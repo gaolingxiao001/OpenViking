@@ -172,13 +172,12 @@ export class ActionService {
     onPreferencesChanged = () => {},
     onNoProgress = null,
     onStaleDecision = null,
-    beforeFinalFreshnessCheck = null,
     loopBreakAfter = LOOP_BREAK_AFTER,
     logger,
   }) {
     Object.assign(this, {
       config, store, connectors, roster, liveness, meetingEnabled, ovClient, ovTools, timers, clock, onTimersChanged, onPreferencesChanged,
-      onNoProgress, onStaleDecision, beforeFinalFreshnessCheck, loopBreakAfter, logger,
+      onNoProgress, onStaleDecision, loopBreakAfter, logger,
     });
     // Loop guard: duplicate outcomes per input in the current turn, cleared
     // by resetLoopGuard() at every turn end.
@@ -478,6 +477,7 @@ export class ActionService {
         }
       }
       const taskIds = Array.isArray(input.task_ids) ? [...new Set(input.task_ids)] : [];
+      caller.taskIds = taskIds;
       if (taskIds.length && this.tasks && name !== 'stay_silent') {
         const working = this.tasks.working(taskIds);
         if (working.length) {
@@ -485,8 +485,8 @@ export class ActionService {
         }
       }
       let result = await this[HANDLERS[name]](input, caller);
-      if (this.tasks && SETTLING.has(name) && !trace.interim && !result.data?.dry_run) {
-        const settled = this.tasks.settleReports({ taskIds, seqs: [trace.decisionSeq, trace.responseSeq],
+      if (this.tasks && silence && !result.data?.dry_run) {
+        const settled = this.tasks.settleReports({ taskIds, seqs: (caller.covers ?? []).map((row) => row.seq),
           by: name, outboxId: name === 'stay_silent' ? null : trace.outboxId ?? result.outbox_id ?? null });
         if (settled) trace.settledReports = settled;
       }
@@ -727,8 +727,8 @@ export class ActionService {
   // subject of a non-chat event).
   fence(input, caller) {
     const row = this.resolveDecision(input, caller);
-    if (!this.isTimerReminder(row)) this.assertFresh(row, caller);
     caller.covers = this.resolveCovers(input, row);
+    if (!this.isTimerReminder(row)) this.assertFresh(row, caller);
     return row;
   }
 
@@ -782,6 +782,13 @@ export class ActionService {
         if (created && previous === 'silent') caller.trace.overrode = 'silent';
       }
       if (covers.length !== 1 || covers[0].seq !== fence.seq) caller.trace.covers = covers.length;
+      if (this.tasks && SETTLING.has(caller.trace.tool) && caller.trace.outboxId != null) {
+        const settled = this.tasks.settleReports({
+          taskIds: caller.taskIds, seqs: covers.map((row) => row.seq),
+          by: caller.trace.tool, outboxId: caller.trace.outboxId,
+        });
+        if (settled) caller.trace.settledReports = settled;
+      }
     } catch (error) {
       // Bookkeeping only: it must never stop the delivery itself.
       this.logger.warn('decision_record_failed', { error: safeError(error) });
@@ -796,6 +803,7 @@ export class ActionService {
   async staySilent(input, caller) {
     const row = this.resolveDecision(input, caller, 'Silence not recorded');
     const covers = this.resolveCovers(input, row, 'Silence not recorded');
+    caller.covers = covers;
     const single = covers.length === 1 && covers[0].seq === row.seq;
     if (!single) caller.trace.covers = covers.length;
     const delivered = (other) => this.store.decisionFor(other.connector_instance, other.event_id)?.outcome === 'delivered';
@@ -846,7 +854,9 @@ export class ActionService {
     if (newerSeq !== null) {
       caller.trace.newerSeq = newerSeq;
       const next = this.saidThere(decision.scope_key, decision.seq, caller);
-      this.staleDecision(decision);
+      for (const row of new Map([decision, ...(caller.covers ?? [])].map((row) => [row.seq, row])).values()) {
+        this.staleDecision(row);
+      }
       throw blocked('stale_decision', `Delivery blocked: a newer authenticated input arrived in the same chat/thread, or about the same subject; reconsider it and list this input in covers if the new decision settles it too. ${next.text}`, next.quote);
     }
   }
@@ -1091,7 +1101,6 @@ export class ActionService {
     // message or a runtime switch could have landed meanwhile. Re-check right
     // before the reservation, with no await in between.
     if (caller.authority) {
-      await this.beforeFinalFreshnessCheck?.({ action, decision: fence });
       this.assertAuthority(caller.authority);
       if (fence) {
         if (!this.isTimerReminder(fence)) this.assertFresh(fence, caller);
@@ -1513,7 +1522,7 @@ export class ActionService {
     const connector = this.route(caller, 'message.retract', 'actions', input.source, { messageId: input.message_id });
     // With decision_id the retraction is fenced and recorded like any other
     // final delivery.
-    if (input.decision_id === undefined && input.covers?.length) {
+    if (input.decision_id === undefined && input.covers !== undefined) {
       throw blocked('invalid_input', `Delivery blocked: covers needs decision_id. ${NO_ACTION}`);
     }
     const fence = input.decision_id === undefined ? null : this.fence(input, caller);
